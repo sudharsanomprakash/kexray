@@ -1,0 +1,82 @@
+# kexray node agent: one pod per node, passive capture of TLS handshakes.
+# Needs: hostNetwork (to see every pod's veth on the node), CAP_NET_RAW,
+# read-only access to pods/services/nodes to label endpoints.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kexray
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kexray
+  namespace: kexray
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kexray
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kexray
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kexray
+subjects:
+  - kind: ServiceAccount
+    name: kexray
+    namespace: kexray
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kexray
+  namespace: kexray
+  labels: {app.kubernetes.io/name: kexray}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: kexray}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: kexray}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      serviceAccountName: kexray
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: kexray
+          image: ghcr.io/sudharsanomprakash/kexray:latest
+          args: ["capture", "--interface=any", "--listen=$(POD_IP):9090"]
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          ports:
+            - {name: http, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 9090}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_RAW"]
+            seccompProfile: {type: RuntimeDefault}

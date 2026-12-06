@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Vet and unit tests
+        run: make test
+      - name: Live capture test (loopback, CAP_NET_RAW)
+        run: make test-live
+      - name: Build
+        run: make build
+      - name: Demo CBOM validates against CycloneDX 1.6
+        run: |
+          ./kexray demo --listen "" --cbom cbom.json
+          python3 -m pip install --quiet 'cyclonedx-python-lib[json-validation]'
+          python3 -c "from cyclonedx.validation.json import JsonStrictValidator as V; from cyclonedx.schema import SchemaVersion as S; e=V(S.V1_6).validate_str(open('cbom.json').read()); print(e or 'valid'); exit(1 if e else 0)"

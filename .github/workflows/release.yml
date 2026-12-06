@@ -2,11 +2,18 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. v0.1.0"
+        required: true
 permissions:
   contents: write
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -15,12 +22,12 @@ jobs:
       - name: Test
         run: make test
       - name: Build archives
-        run: make dist VERSION=${GITHUB_REF_NAME}
+        run: make dist VERSION="$VERSION"
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes=.github/releases/${GITHUB_REF_NAME}.md
+          notes=".github/releases/$VERSION.md"
           [ -f "$notes" ] || notes=/dev/null
-          gh release create "${GITHUB_REF_NAME}" dist/* --draft \
-            --title "kexray ${GITHUB_REF_NAME}" --notes-file "$notes"
+          gh release create "$VERSION" dist/* --draft --target "$GITHUB_SHA" \
+            --title "kexray $VERSION" --notes-file "$notes"

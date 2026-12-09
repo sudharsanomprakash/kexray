@@ -140,3 +140,6 @@ make demo
 ## License
 
 Apache-2.0
+
+kexray is an independent open-source project, built in personal time. It is not
+affiliated with or endorsed by any employer.

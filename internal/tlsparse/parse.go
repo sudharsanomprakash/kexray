@@ -70,6 +70,10 @@ type ServerFlight struct {
 	// comes from ServerHello.key_share; in TLS 1.2 from ServerKeyExchange.
 	Group    uint16
 	HasGroup bool
+	// DHPrimeBits is the size of the finite-field Diffie-Hellman prime a TLS
+	// 1.2 DHE server sent in ServerKeyExchange (0 if not DHE or not seen).
+	// TLS 1.2 DHE has no named group: the server picks its own parameters.
+	DHPrimeBits int
 	// HRR is set when the server sent a HelloRetryRequest (asking the client
 	// for a different key share), and HRRGroup is the group it asked for.
 	HRR      bool
@@ -121,7 +125,7 @@ func ParseServer(stream []byte) (sf *ServerFlight, done bool, err error) {
 	if len(msgs) > 0 && msgs[0].typ != msgServerHello {
 		return nil, false, ErrNotTLS
 	}
-	var cipherIsECDHE bool
+	var cipherIsECDHE, cipherIsDHE bool
 	for _, m := range msgs {
 		switch m.typ {
 		case msgServerHello:
@@ -141,6 +145,7 @@ func ParseServer(stream []byte) (sf *ServerFlight, done bool, err error) {
 			*sf = *hello
 			sf.HRR, sf.HRRGroup = prevHRR, prevHRRGroup
 			_, cipherIsECDHE = suiteKex(sf.CipherSuite)
+			cipherIsDHE = SuiteIsFFDHE(sf.CipherSuite)
 			if sf.Version >= 0x0304 {
 				// Everything after ServerHello is encrypted in TLS 1.3.
 				return sf, true, nil
@@ -153,6 +158,17 @@ func ParseServer(stream []byte) (sf *ServerFlight, done bool, err error) {
 			if sf != nil && cipherIsECDHE && len(m.body) >= 3 && m.body[0] == 3 {
 				sf.Group = uint16(m.body[1])<<8 | uint16(m.body[2])
 				sf.HasGroup = true
+			}
+			if sf != nil && cipherIsDHE {
+				// ServerDHParams: dh_p<1..2^16-1>, dh_g, dh_Ys (RFC 5246 7.4.3).
+				r := reader{b: m.body}
+				p := r.vec16()
+				for len(p) > 0 && p[0] == 0 {
+					p = p[1:]
+				}
+				if !r.err && len(p) > 0 {
+					sf.DHPrimeBits = len(p)*8 - leadingZeros(p[0])
+				}
 			}
 		case msgServerHelloDone:
 			if sf != nil {
@@ -378,6 +394,44 @@ func suiteKex(id uint16) (rsa, ecdhe bool) {
 func SuiteIsRSAKeyTransport(id uint16) bool {
 	rsa, _ := suiteKex(id)
 	return rsa
+}
+
+// ffdheSuites are the TLS 1.2 cipher suites with finite-field (DHE) key
+// exchange. Go's crypto/tls does not implement them, so it has no names.
+var ffdheSuites = map[uint16]string{
+	0x0016: "TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA",
+	0x0032: "TLS_DHE_DSS_WITH_AES_128_CBC_SHA",
+	0x0033: "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+	0x0038: "TLS_DHE_DSS_WITH_AES_256_CBC_SHA",
+	0x0039: "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
+	0x0040: "TLS_DHE_DSS_WITH_AES_128_CBC_SHA256",
+	0x0067: "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256",
+	0x006A: "TLS_DHE_DSS_WITH_AES_256_CBC_SHA256",
+	0x006B: "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256",
+	0x009E: "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256",
+	0x009F: "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384",
+	0x00A2: "TLS_DHE_DSS_WITH_AES_128_GCM_SHA256",
+	0x00A3: "TLS_DHE_DSS_WITH_AES_256_GCM_SHA384",
+	0xC09E: "TLS_DHE_RSA_WITH_AES_128_CCM",
+	0xC09F: "TLS_DHE_RSA_WITH_AES_256_CCM",
+	0xCCAA: "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+}
+
+// SuiteIsFFDHE reports whether a TLS 1.2 suite uses finite-field DHE.
+func SuiteIsFFDHE(id uint16) bool {
+	_, ok := ffdheSuites[id]
+	return ok
+}
+
+// FFDHESuiteName returns the IANA name of a DHE suite, or "" if id is not one.
+func FFDHESuiteName(id uint16) string { return ffdheSuites[id] }
+
+func leadingZeros(b byte) int {
+	n := 0
+	for i := 7; i >= 0 && b&(1<<i) == 0; i-- {
+		n++
+	}
+	return n
 }
 
 func isGREASE(v uint16) bool { return v&0x0f0f == 0x0a0a && v>>8 == v&0xff }

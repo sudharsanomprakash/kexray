@@ -3,6 +3,8 @@
 package inventory
 
 import (
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/x509"
 	"fmt"
 	"net/netip"
@@ -143,6 +145,14 @@ func Classify(h flow.Handshake, r Resolver) Observation {
 	}
 	o.Version = tlsinfo.VersionName(sf.Version)
 	o.CipherSuite = tlsinfo.CipherSuiteName(sf.CipherSuite)
+	if n := tlsparse.FFDHESuiteName(sf.CipherSuite); n != "" {
+		o.CipherSuite = n
+		o.KEXClass = tlsinfo.ClassClassical
+		o.Group = "DHE"
+		if sf.DHPrimeBits > 0 {
+			o.Group = fmt.Sprintf("DHE-%d", sf.DHPrimeBits)
+		}
+	}
 	o.HRR = sf.HRR
 	if sf.HasGroup {
 		g := tlsinfo.LookupGroup(sf.Group)
@@ -177,10 +187,10 @@ func Classify(h flow.Handshake, r Resolver) Observation {
 
 func certKeyAlg(c *x509.Certificate) string {
 	switch k := c.PublicKey.(type) {
-	case interface{ Size() int }:
-		if c.PublicKeyAlgorithm == x509.RSA {
-			return fmt.Sprintf("RSA-%d", k.Size()*8)
-		}
+	case *rsa.PublicKey:
+		return fmt.Sprintf("RSA-%d", k.Size()*8)
+	case *ecdsa.PublicKey:
+		return "ECDSA-" + strings.ReplaceAll(k.Curve.Params().Name, "-", "") // e.g. ECDSA-P256
 	}
 	return c.PublicKeyAlgorithm.String()
 }

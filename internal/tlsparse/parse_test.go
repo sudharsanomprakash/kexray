@@ -147,3 +147,56 @@ func contains(xs []uint16, v uint16) bool {
 	}
 	return false
 }
+
+// dheServerFlight builds a TLS 1.2 DHE server flight by hand (Go's crypto/tls
+// does not implement DHE): ServerHello, an empty Certificate,
+// ServerKeyExchange with a prime of the given size, and ServerHelloDone.
+func dheServerFlight(suite uint16, primeBits int) []byte {
+	hs := func(typ byte, body []byte) []byte {
+		n := len(body)
+		return append([]byte{typ, byte(n >> 16), byte(n >> 8), byte(n)}, body...)
+	}
+	vec16 := func(b []byte) []byte { return append([]byte{byte(len(b) >> 8), byte(len(b))}, b...) }
+
+	hello := []byte{0x03, 0x03}
+	hello = append(hello, make([]byte, 32)...)            // random
+	hello = append(hello, 0)                              // empty session id
+	hello = append(hello, byte(suite>>8), byte(suite), 0) // suite, null compression
+
+	p := make([]byte, (primeBits+7)/8)
+	p[0] = 0x80 >> ((8 - primeBits%8) % 8) // top bit set: exactly primeBits long
+	p[len(p)-1] |= 1
+	ske := append(vec16(p), vec16([]byte{2})...)      // dh_p, dh_g
+	ske = append(ske, vec16(make([]byte, len(p)))...) // dh_Ys
+	ske = append(ske, 0x04, 0x01, 0x00, 0x00)         // sig scheme + empty signature
+
+	var msgs []byte
+	msgs = append(msgs, hs(2, hello)...)
+	msgs = append(msgs, hs(11, []byte{0, 0, 0})...) // no certificates
+	msgs = append(msgs, hs(12, ske)...)
+	msgs = append(msgs, hs(14, nil)...)
+	return append([]byte{22, 0x03, 0x03, byte(len(msgs) >> 8), byte(len(msgs))}, msgs...)
+}
+
+func TestTLS12FFDHEPrimeSize(t *testing.T) {
+	for _, bits := range []int{1024, 2048, 3072} {
+		sf, done, err := tlsparse.ParseServer(dheServerFlight(0x009E, bits))
+		if err != nil || !done {
+			t.Fatalf("%d: done=%v err=%v", bits, done, err)
+		}
+		if sf.DHPrimeBits != bits {
+			t.Errorf("DHPrimeBits = %d, want %d", sf.DHPrimeBits, bits)
+		}
+		if sf.HasGroup {
+			t.Errorf("%d: DHE must not report a named group", bits)
+		}
+	}
+	if !tlsparse.SuiteIsFFDHE(0x009E) || tlsparse.SuiteIsFFDHE(0xC02F) {
+		t.Error("SuiteIsFFDHE misclassifies DHE vs ECDHE")
+	}
+	// A truncated ServerKeyExchange must not panic or report a size.
+	b := dheServerFlight(0x0033, 2048)
+	if sf, _, _ := tlsparse.ParseServer(b[:120]); sf != nil && sf.DHPrimeBits != 0 {
+		t.Errorf("truncated flight reported %d bits", sf.DHPrimeBits)
+	}
+}

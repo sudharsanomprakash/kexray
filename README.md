@@ -15,6 +15,10 @@ sidecars, no active probing.
 
 ## Why now
 
+* On December 30, 2026, five US agencies (ODNI, ONCD, NSA, CISA, NIST) told
+  the private sector which algorithms to migrate first: DSA and deprecated
+  Diffie-Hellman groups *immediately*, and elliptic curves other than P-384 and
+  P-521 (P-256, X25519) *quickly*. kexray labels every connection with its tier.
 * The NSA's December 2026 advisory and US federal policy (EO 14412, OMB M-26-15,
   CNSA 2.0 for new national-security-system purchases from 1 January 2027) all
   start with *inventory your cryptography*.
@@ -62,7 +66,12 @@ Prometheus gives you the cluster-wide picture.
 
 ```bash
 kexray analyze --fail-below 0.95 integration-test-traffic.pcap
+
+# Fail if anything needs "mitigate immediately" under the Dec 30, 2026 statement
+kexray analyze --fail-on mitigate-immediately integration-test-traffic.pcap
 ```
+
+Both exit with status 3 when the gate fails.
 
 ## What it reports
 
@@ -78,10 +87,34 @@ kexray analyze --fail-below 0.95 integration-test-traffic.pcap
 Splitting `server-not-pq` from `client-not-pq` tells you *which team* owns each
 fix. Only passive observation of both hellos can make that call.
 
+### US joint statement tiers (Dec 30, 2026)
+
+Every connection also gets a tier from the *USG Follow-Up Joint Statement on
+Post Quantum Cryptography* (ODNI, ONCD, NSA, CISA, NIST, December 30, 2026),
+from its key exchange and, where visible, its certificate. The worst part wins.
+
+| Tier | What kexray sees | Statement |
+|---|---|---|
+| `mitigate-immediately` | DSA certificate or `DHE_DSS` suite; finite-field DH under 2048 bits | "DSA, the deprecated Diffie-Hellman groups, and pairing-based cryptography ... should be mitigated immediately" |
+| `transition-quickly` | X25519, X448, P-256 key exchange; ECDSA P-256 or Ed25519 certificate | "Prime Field Elliptic Curves other than P-384 or P-521 ... should be quickly transitioned" |
+| `not-listed` | RSA, P-384, P-521, DH of 2048 bits or more | Not named, but still breakable by a quantum computer |
+| `migrated` | ML-KEM hybrid or pure key exchange | |
+| `unknown` | Key exchange not observed | |
+
+Interpretation, documented in [`internal/policy`](internal/policy/usg2026.go):
+X25519 and X448 count as prime field curves (Ed25519, named in the statement,
+uses the same curve as X25519). "Deprecated DH groups" means primes under 2048
+bits, which NIST SP 800-131A disallows. The 2048-bit groups among the statement's
+examples (IKE groups 23 and 24) can only be told apart by their exact prime,
+which kexray doesn't match yet. The statement also says to put high-value assets
+first; kexray can't see asset value, so join its output with your asset
+inventory. This is a reading of public guidance, not legal or compliance advice.
+
 Endpoints: `/` (HTML report) · `/cbom.json` (CycloneDX 1.6, validated against the
 official schema in CI) · `/api/v1/snapshot` (JSON) · `/metrics` (Prometheus).
 
-Key metrics: `kexray_pq_readiness_ratio`, `kexray_risk_score`, and
+Key metrics: `kexray_pq_readiness_ratio`, `kexray_risk_score`,
+`kexray_handshakes_by_usg2026_total{urgency}`, and
 `kexray_tls_handshakes_total{client_workload,server_workload,kex_group,verdict,...}`.
 
 ## How it works
@@ -94,8 +127,8 @@ Key metrics: `kexray_pq_readiness_ratio`, `kexray_risk_score`, and
    random.
 3. The cleartext hellos are parsed: the groups and key shares the client
    offered, and the group the server selected (including after a
-   HelloRetryRequest). For TLS 1.2 it also reads `ServerKeyExchange` and the
-   certificate chain.
+   HelloRetryRequest). For TLS 1.2 it also reads `ServerKeyExchange` (the ECDHE
+   curve, or the size of a finite-field DH prime) and the certificate chain.
 4. IPs are mapped to Kubernetes workloads, and each handshake is classified and
    aggregated per workload pair.
 

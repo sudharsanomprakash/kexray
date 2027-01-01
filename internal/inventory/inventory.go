@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sudharsanomprakash/kexray/internal/flow"
+	"github.com/sudharsanomprakash/kexray/internal/policy"
 	"github.com/sudharsanomprakash/kexray/internal/tlsinfo"
 	"github.com/sudharsanomprakash/kexray/internal/tlsparse"
 )
@@ -103,7 +104,9 @@ type Observation struct {
 	CertSigAlg      string           `json:"certSignatureAlgorithm,omitempty"`
 	CertSubject     string           `json:"certSubject,omitempty"`
 	Verdict         Verdict          `json:"verdict"`
-	groupID         uint16
+	// USG2026 is the tier under the Dec 30, 2026 USG joint statement.
+	USG2026 policy.Assessment `json:"usg2026"`
+	groupID uint16
 }
 
 // Classify turns a raw handshake into an Observation.
@@ -141,6 +144,7 @@ func Classify(h flow.Handshake, r Resolver) Observation {
 		if !o.ClientOfferedPQ {
 			o.Verdict = VerdictClientGap
 		}
+		o.USG2026 = assessUSG2026(o)
 		return o
 	}
 	o.Version = tlsinfo.VersionName(sf.Version)
@@ -182,7 +186,22 @@ func Classify(h flow.Handshake, r Resolver) Observation {
 	default:
 		o.Verdict = VerdictClientGap
 	}
+	o.USG2026 = assessUSG2026(o)
 	return o
+}
+
+// assessUSG2026 applies the Dec 30, 2026 joint statement to an observation.
+func assessUSG2026(o Observation) policy.Assessment {
+	in := policy.Input{CipherSuite: o.CipherSuite, CertKeyAlg: o.CertKeyAlg}
+	switch {
+	case o.KEXClass == tlsinfo.ClassRSAKeyTransport:
+		in.KEXComponents = []string{"RSA"}
+	case o.groupID != 0 && o.KEXClass != tlsinfo.ClassUnknown:
+		in.KEXComponents = tlsinfo.LookupGroup(o.groupID).Components
+	case strings.HasPrefix(o.Group, "DHE"):
+		in.KEXComponents = []string{o.Group}
+	}
+	return policy.USG2026(in)
 }
 
 func certKeyAlg(c *x509.Certificate) string {
@@ -197,23 +216,24 @@ func certKeyAlg(c *x509.Certificate) string {
 
 // Edge aggregates observations sharing client, server and crypto parameters.
 type Edge struct {
-	Client      Endpoint         `json:"client"`
-	Server      Endpoint         `json:"server"`
-	ServerPort  uint16           `json:"serverPort"`
-	SNI         string           `json:"sni,omitempty"`
-	Version     string           `json:"tlsVersion"`
-	CipherSuite string           `json:"cipherSuite,omitempty"`
-	Group       string           `json:"kexGroup,omitempty"`
-	KEXClass    tlsinfo.KEXClass `json:"kexClass"`
-	CertKeyAlg  string           `json:"certKeyAlgorithm,omitempty"`
-	CertSigAlg  string           `json:"certSignatureAlgorithm,omitempty"`
-	ClientPQSig bool             `json:"clientOffersPQSignatures"`
-	HRR         bool             `json:"helloRetryRequest"`
-	Verdict     Verdict          `json:"verdict"`
-	Risk        int              `json:"risk"`
-	Count       uint64           `json:"handshakes"`
-	FirstSeen   time.Time        `json:"firstSeen"`
-	LastSeen    time.Time        `json:"lastSeen"`
+	Client      Endpoint          `json:"client"`
+	Server      Endpoint          `json:"server"`
+	ServerPort  uint16            `json:"serverPort"`
+	SNI         string            `json:"sni,omitempty"`
+	Version     string            `json:"tlsVersion"`
+	CipherSuite string            `json:"cipherSuite,omitempty"`
+	Group       string            `json:"kexGroup,omitempty"`
+	KEXClass    tlsinfo.KEXClass  `json:"kexClass"`
+	CertKeyAlg  string            `json:"certKeyAlgorithm,omitempty"`
+	CertSigAlg  string            `json:"certSignatureAlgorithm,omitempty"`
+	ClientPQSig bool              `json:"clientOffersPQSignatures"`
+	HRR         bool              `json:"helloRetryRequest"`
+	Verdict     Verdict           `json:"verdict"`
+	USG2026     policy.Assessment `json:"usg2026"`
+	Risk        int               `json:"risk"`
+	Count       uint64            `json:"handshakes"`
+	FirstSeen   time.Time         `json:"firstSeen"`
+	LastSeen    time.Time         `json:"lastSeen"`
 	groupID     uint16
 }
 
@@ -263,7 +283,7 @@ func (inv *Inventory) Add(o Observation) {
 		e = &Edge{
 			Client: o.Client, Server: o.Server, ServerPort: o.ServerPort, SNI: o.SNI,
 			Version: o.Version, CipherSuite: o.CipherSuite, Group: o.Group, KEXClass: o.KEXClass,
-			CertKeyAlg: o.CertKeyAlg, CertSigAlg: o.CertSigAlg, Verdict: o.Verdict,
+			CertKeyAlg: o.CertKeyAlg, CertSigAlg: o.CertSigAlg, Verdict: o.Verdict, USG2026: o.USG2026,
 			Risk: Verdicts[o.Verdict].Risk, FirstSeen: o.Time, groupID: o.groupID,
 		}
 		inv.edges[k] = e
@@ -272,6 +292,9 @@ func (inv *Inventory) Add(o Observation) {
 	e.LastSeen = o.Time
 	e.HRR = e.HRR || o.HRR
 	e.ClientPQSig = e.ClientPQSig || o.ClientPQSig
+	if o.USG2026.Urgency > e.USG2026.Urgency {
+		e.USG2026 = o.USG2026
+	}
 	inv.mu.Unlock()
 	if inv.onAdd != nil {
 		inv.onAdd(o)
@@ -291,18 +314,20 @@ type ServerSummary struct {
 
 // Snapshot is a point-in-time view used by reports, CBOM and APIs.
 type Snapshot struct {
-	GeneratedAt  time.Time          `json:"generatedAt"`
-	Since        time.Time          `json:"since"`
-	Handshakes   uint64             `json:"handshakes"`
-	Observed     uint64             `json:"observedHandshakes"` // server side seen
-	QuantumSafe  uint64             `json:"quantumSafeHandshakes"`
-	Readiness    float64            `json:"pqReadiness"` // QuantumSafe / Observed
-	RiskScore    int                `json:"riskScore"`   // handshake-weighted, 0..100
-	ByVerdict    map[Verdict]uint64 `json:"byVerdict"`
-	ByGroup      map[string]uint64  `json:"byKexGroup"`
-	Edges        []Edge             `json:"edges"`
-	Servers      []ServerSummary    `json:"servers"`
-	DroppedEdges uint64             `json:"droppedEdges"`
+	GeneratedAt time.Time          `json:"generatedAt"`
+	Since       time.Time          `json:"since"`
+	Handshakes  uint64             `json:"handshakes"`
+	Observed    uint64             `json:"observedHandshakes"` // server side seen
+	QuantumSafe uint64             `json:"quantumSafeHandshakes"`
+	Readiness   float64            `json:"pqReadiness"` // QuantumSafe / Observed
+	RiskScore   int                `json:"riskScore"`   // handshake-weighted, 0..100
+	ByVerdict   map[Verdict]uint64 `json:"byVerdict"`
+	ByGroup     map[string]uint64  `json:"byKexGroup"`
+	// ByUSG2026 counts handshakes per Dec 30, 2026 joint-statement tier.
+	ByUSG2026    map[policy.Urgency]uint64 `json:"byUSG2026"`
+	Edges        []Edge                    `json:"edges"`
+	Servers      []ServerSummary           `json:"servers"`
+	DroppedEdges uint64                    `json:"droppedEdges"`
 }
 
 // Snapshot returns a sorted copy of the inventory.
@@ -310,7 +335,7 @@ func (inv *Inventory) Snapshot() Snapshot {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	s := Snapshot{GeneratedAt: time.Now(), Since: inv.started, Handshakes: inv.total,
-		ByVerdict: map[Verdict]uint64{}, ByGroup: map[string]uint64{}, DroppedEdges: inv.dropped}
+		ByVerdict: map[Verdict]uint64{}, ByGroup: map[string]uint64{}, ByUSG2026: map[policy.Urgency]uint64{}, DroppedEdges: inv.dropped}
 	for v, n := range inv.byVerd {
 		s.ByVerdict[v] = n
 	}
@@ -320,6 +345,7 @@ func (inv *Inventory) Snapshot() Snapshot {
 	for _, e := range inv.edges {
 		s.Edges = append(s.Edges, *e)
 		weighted += uint64(e.Risk) * e.Count
+		s.ByUSG2026[e.USG2026.Urgency] += e.Count
 		if e.Verdict != VerdictUnobserved {
 			s.Observed += e.Count
 			g := e.Group

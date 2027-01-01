@@ -9,6 +9,7 @@ import (
 	"github.com/sudharsanomprakash/kexray/internal/cbom"
 	"github.com/sudharsanomprakash/kexray/internal/demo"
 	"github.com/sudharsanomprakash/kexray/internal/inventory"
+	"github.com/sudharsanomprakash/kexray/internal/policy"
 	"github.com/sudharsanomprakash/kexray/internal/server"
 )
 
@@ -22,6 +23,12 @@ func TestDemoEndToEnd(t *testing.T) {
 	want := map[inventory.Verdict]uint64{
 		inventory.VerdictQuantumSafe: 85, inventory.VerdictServerGap: 37,
 		inventory.VerdictClientGap: 18, inventory.VerdictLegacyTLS: 30, inventory.VerdictNoPFS: 6,
+	}
+	wantUSG := map[policy.Urgency]uint64{policy.Migrated: 85, policy.TransitionQuickly: 85, policy.NotListed: 6}
+	for u, n := range wantUSG {
+		if s.ByUSG2026[u] != n {
+			t.Errorf("USG 2026 %s: got %d want %d", u, s.ByUSG2026[u], n)
+		}
 	}
 	for v, n := range want {
 		if s.ByVerdict[v] != n {

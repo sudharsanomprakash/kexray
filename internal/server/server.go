@@ -13,6 +13,7 @@ import (
 	"github.com/sudharsanomprakash/kexray/internal/cbom"
 	"github.com/sudharsanomprakash/kexray/internal/flow"
 	"github.com/sudharsanomprakash/kexray/internal/inventory"
+	"github.com/sudharsanomprakash/kexray/internal/policy"
 )
 
 // StatsFunc returns capture counters and the number of in-flight flows.
@@ -93,6 +94,11 @@ func WriteMetrics(w io.Writer, snap inventory.Snapshot, stats StatsFunc) {
 	sort.Strings(vs)
 	for _, v := range vs {
 		fmt.Fprintf(w, "kexray_handshakes_by_verdict_total{verdict=%q} %d\n", v, snap.ByVerdict[inventory.Verdict(v)])
+	}
+	fmt.Fprintln(w, "# HELP kexray_handshakes_by_usg2026_total TLS handshakes by tier of the Dec 30, 2026 USG joint statement on PQC.")
+	fmt.Fprintln(w, "# TYPE kexray_handshakes_by_usg2026_total counter")
+	for _, u := range policy.Urgencies {
+		fmt.Fprintf(w, "kexray_handshakes_by_usg2026_total{urgency=%q} %d\n", u, snap.ByUSG2026[u])
 	}
 	fmt.Fprintln(w, "# HELP kexray_pq_readiness_ratio Share of observed handshakes that negotiated post-quantum key exchange.")
 	fmt.Fprintln(w, "# TYPE kexray_pq_readiness_ratio gauge")

@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/sudharsanomprakash/kexray/internal/inventory"
+	"github.com/sudharsanomprakash/kexray/internal/policy"
 )
 
 type verdictRow struct {
@@ -24,6 +25,13 @@ type reportData struct {
 	MoreEdges      int
 	Servers        []inventory.ServerSummary
 	Groups         []groupRow
+	USG            []usgRow
+}
+
+type usgRow struct {
+	Urgency policy.Urgency
+	Count   uint64
+	Pct     float64
 }
 
 type groupRow struct {
@@ -47,6 +55,11 @@ func WriteReport(w io.Writer, s inventory.Snapshot, scope, version string) error
 		d.Groups = append(d.Groups, groupRow{g, n, pct(n, s.Observed)})
 	}
 	sort.Slice(d.Groups, func(i, j int) bool { return d.Groups[i].Count > d.Groups[j].Count })
+	for _, u := range policy.Urgencies {
+		if n := s.ByUSG2026[u]; n > 0 {
+			d.USG = append(d.USG, usgRow{u, n, pct(n, s.Handshakes)})
+		}
+	}
 	d.Edges = s.Edges
 	if len(d.Edges) > 200 {
 		d.MoreEdges = len(d.Edges) - 200
@@ -72,6 +85,7 @@ var reportTmpl = template.Must(template.New("report").Funcs(template.FuncMap{
 	"ts":     func(s inventory.Snapshot) string { return s.GeneratedAt.UTC().Format("2006-01-02 15:04 UTC") },
 	"since":  func(s inventory.Snapshot) string { return s.Since.UTC().Format("2006-01-02 15:04 UTC") },
 	"riskcl": riskClass,
+	"urgcl":  urgencyClass,
 }).Parse(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>kexray: post-quantum TLS readiness{{if .Scope}} for {{.Scope}}{{end}}</title>
@@ -112,6 +126,12 @@ footer{color:var(--mute);font-size:12px;margin-top:28px;border-top:1px solid var
 <div class="bar">{{range .Verdicts}}<span class="{{riskcl .Info.Risk}}" style="width:{{pct1 .Pct}};background:currentColor" title="{{.Verdict}}: {{.Count}}"></span>{{end}}</div>
 <div class="legend">{{range .Verdicts}}<span class="{{riskcl .Info.Risk}}" style="background:none"><i style="background:currentColor"></i><span style="color:var(--ink)">{{.Info.Title}} — {{.Count}} ({{pct1 .Pct}})</span></span>{{end}}</div>
 
+<h2>U.S. joint statement of Dec 30, 2026</h2>
+<p class="fix">Tiers from the USG Follow-Up Joint Statement on Post Quantum Cryptography (ODNI, ONCD, NSA, CISA, NIST). The statement also asks to put high-value assets first; combine this with your asset inventory.</p>
+<table><thead><tr><th>Tier</th><th class="n">Handshakes</th><th class="n">Share</th></tr></thead><tbody>
+{{range .USG}}<tr><td><span class="b {{urgcl .Urgency}}">{{.Urgency}}</span> {{.Urgency.Title}}</td><td class="n">{{.Count}}</td><td class="n">{{pct1 .Pct}}</td></tr>
+{{end}}</tbody></table>
+
 <h2>Servers, worst first</h2>
 <table><thead><tr><th>Server workload</th><th>Ports</th><th class="n">Clients</th><th class="n">Handshakes</th><th class="n">PQ readiness</th><th>Worst finding</th></tr></thead><tbody>
 {{range .Servers}}<tr><td><code>{{.Server}}</code> <span class="fix">{{.Server.Kind}}</span></td><td>{{range $i,$p := .Ports}}{{if $i}}, {{end}}{{$p}}{{end}}</td><td class="n">{{.Clients}}</td><td class="n">{{.Handshakes}}</td><td class="n">{{ratio .Readiness}}</td><td><span class="b {{riskcl .WorstRisk}}">risk {{.WorstRisk}}</span></td></tr>
@@ -120,7 +140,7 @@ footer{color:var(--mute);font-size:12px;margin-top:28px;border-top:1px solid var
 <h2>Connections and remediation</h2>
 <table><thead><tr><th>Verdict</th><th>Client → Server</th><th>TLS</th><th>Key exchange</th><th class="n">Handshakes</th></tr></thead><tbody>
 {{range .Edges}}{{$i := info .Verdict}}<tr>
-<td><span class="b {{riskcl .Risk}}">{{.Verdict}}</span><div class="fix" style="max-width:420px">{{$i.Remediation}}</div></td>
+<td><span class="b {{riskcl .Risk}}">{{.Verdict}}</span> <span class="b {{urgcl .USG2026.Urgency}}" title="Dec 30, 2026 USG joint statement">{{.USG2026.Urgency}}</span><div class="fix" style="max-width:420px">{{$i.Remediation}}</div>{{range .USG2026.Findings}}{{if ge .Urgency 3}}<div class="fix" style="max-width:420px">{{.Part}} {{.Alg}}: {{.Reason}}</div>{{end}}{{end}}</td>
 <td><code>{{.Client}}</code> → <code>{{.Server}}:{{.ServerPort}}</code>{{if .SNI}}<div class="fix">SNI {{.SNI}}</div>{{end}}</td>
 <td>{{.Version}}<div class="fix">{{.CipherSuite}}</div></td>
 <td><code>{{if .Group}}{{.Group}}{{else}}—{{end}}</code>{{if .HRR}}<div class="fix">needed HelloRetryRequest (+1 RTT)</div>{{end}}{{if .CertKeyAlg}}<div class="fix">cert {{.CertKeyAlg}} / {{.CertSigAlg}} (quantum-vulnerable)</div>{{end}}</td>
@@ -137,6 +157,18 @@ footer{color:var(--mute);font-size:12px;margin-top:28px;border-top:1px solid var
 TLS 1.3 server certificates are encrypted on the wire, so authentication algorithms are only reported for TLS 1.2 and below.
 Machine-readable: <code>/cbom.json</code> (CycloneDX 1.6 CBOM) · <code>/api/v1/snapshot</code> · <code>/metrics</code></footer>
 </main></body></html>`))
+
+func urgencyClass(u policy.Urgency) string {
+	switch u {
+	case policy.MitigateImmediately:
+		return "bad"
+	case policy.TransitionQuickly:
+		return "mid"
+	case policy.Migrated:
+		return "ok"
+	}
+	return "info"
+}
 
 func riskClass(r int) string {
 	switch {

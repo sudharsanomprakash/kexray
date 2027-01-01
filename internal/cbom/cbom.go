@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sudharsanomprakash/kexray/internal/inventory"
+	"github.com/sudharsanomprakash/kexray/internal/policy"
 	"github.com/sudharsanomprakash/kexray/internal/tlsinfo"
 )
 
@@ -118,6 +119,12 @@ func Render(s inventory.Snapshot, opt Options) ([]byte, error) {
 			},
 		},
 	}
+	for _, u := range policy.Urgencies {
+		if n := s.ByUSG2026[u]; n > 0 {
+			b.Metadata.Properties = append(b.Metadata.Properties,
+				property{"kexray:usg2026:" + u.String(), strconv.FormatUint(n, 10)})
+		}
+	}
 	if opt.Scope != "" {
 		b.Metadata.Component = &component{Type: "platform", Name: opt.Scope}
 	}
@@ -137,6 +144,7 @@ func Render(s inventory.Snapshot, opt Options) ([]byte, error) {
 		deps    map[string]bool
 		clients map[string]bool
 		verdict map[inventory.Verdict]uint64
+		usg     policy.Urgency
 		count   uint64
 	}
 	protos := map[protoKey]*protoAgg{}
@@ -168,6 +176,7 @@ func Render(s inventory.Snapshot, opt Options) ([]byte, error) {
 		p.count += e.Count
 		p.clients[e.Client.String()] = true
 		p.verdict[e.Verdict] += e.Count
+		p.usg = max(p.usg, e.USG2026.Urgency)
 		var refs []string
 		if e.Group != "" {
 			ref := addAlgo(groupComponent(e))
@@ -251,7 +260,8 @@ func Render(s inventory.Snapshot, opt Options) ([]byte, error) {
 		sort.Strings(clients)
 		p.comp.Properties = append(p.comp.Properties,
 			property{"kexray:handshakes", strconv.FormatUint(p.count, 10)},
-			property{"kexray:clients", strings.Join(clients, ",")})
+			property{"kexray:clients", strings.Join(clients, ",")},
+			property{"kexray:usg2026Urgency", p.usg.String()})
 		for _, v := range sortedVerdicts(p.verdict) {
 			p.comp.Properties = append(p.comp.Properties, property{"kexray:verdict:" + string(v), strconv.FormatUint(p.verdict[v], 10)})
 		}

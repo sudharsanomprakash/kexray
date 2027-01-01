@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -25,11 +26,21 @@ import (
 	"github.com/sudharsanomprakash/kexray/internal/inventory"
 	"github.com/sudharsanomprakash/kexray/internal/k8s"
 	"github.com/sudharsanomprakash/kexray/internal/netparse"
+	"github.com/sudharsanomprakash/kexray/internal/policy"
 	"github.com/sudharsanomprakash/kexray/internal/server"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
+
+func init() {
+	// "go install ...@v0.2.0" sets no ldflags; take the module version.
+	if version == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			version = bi.Main.Version
+		}
+	}
+}
 
 const usage = `kexray - passive post-quantum TLS observability
 
@@ -161,6 +172,7 @@ func runAnalyze(args []string) error {
 	htmlOut := fs.String("html", "", "write the HTML report to this file")
 	top := fs.Int("top", 20, "number of connections to print")
 	failBelow := fs.Float64("fail-below", -1, "exit with status 3 if PQ readiness (0-1) is below this; for CI gates")
+	failOn := fs.String("fail-on", "", "exit with status 3 if any handshake is at or above this Dec 30, 2026 USG joint-statement tier: mitigate-immediately or transition-quickly")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: kexray analyze [flags] FILE.pcap")
 		fs.PrintDefaults()
@@ -168,6 +180,17 @@ func runAnalyze(args []string) error {
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		fs.Usage()
+		os.Exit(2)
+	}
+	var gate policy.Urgency
+	switch *failOn {
+	case "":
+	case policy.MitigateImmediately.String():
+		gate = policy.MitigateImmediately
+	case policy.TransitionQuickly.String():
+		gate = policy.TransitionQuickly
+	default:
+		fmt.Fprintf(os.Stderr, "--fail-on must be mitigate-immediately or transition-quickly, not %q\n", *failOn)
 		os.Exit(2)
 	}
 	src, err := capture.OpenPcap(fs.Arg(0))
@@ -188,6 +211,18 @@ func runAnalyze(args []string) error {
 	if *failBelow >= 0 && snap.Readiness < *failBelow {
 		fmt.Fprintf(os.Stderr, "PQ readiness %.1f%% is below the required %.1f%%\n", 100*snap.Readiness, 100**failBelow)
 		os.Exit(3)
+	}
+	if gate > 0 {
+		var n uint64
+		for u, c := range snap.ByUSG2026 {
+			if u >= gate {
+				n += c
+			}
+		}
+		if n > 0 {
+			fmt.Fprintf(os.Stderr, "%d handshakes are at or above the %q tier of the Dec 30, 2026 USG joint statement\n", n, gate)
+			os.Exit(3)
+		}
 	}
 	return nil
 }
@@ -254,19 +289,26 @@ func writeOutputs(snap inventory.Snapshot, cbomPath, jsonPath, htmlPath, scope s
 
 func printSummary(w io.Writer, s inventory.Snapshot, top int) {
 	fmt.Fprintf(w, "\nHandshakes: %d (server side observed: %d)\n", s.Handshakes, s.Observed)
-	fmt.Fprintf(w, "PQ readiness: %.1f%%   Risk score: %d/100\n\n", 100*s.Readiness, s.RiskScore)
+	fmt.Fprintf(w, "PQ readiness: %.1f%%   Risk score: %d/100\n", 100*s.Readiness, s.RiskScore)
+	fmt.Fprint(w, "USG joint statement (Dec 30, 2026):")
+	for _, u := range policy.Urgencies {
+		if n := s.ByUSG2026[u]; n > 0 {
+			fmt.Fprintf(w, "  %s %d", u, n)
+		}
+	}
+	fmt.Fprint(w, "\n\n")
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "RISK\tVERDICT\tCLIENT -> SERVER\tTLS\tKEY EXCHANGE\tCOUNT")
+	fmt.Fprintln(tw, "RISK\tVERDICT\tUSG 2026\tCLIENT -> SERVER\tTLS\tKEY EXCHANGE\tCOUNT")
 	for i, e := range s.Edges {
 		if i == top {
-			fmt.Fprintf(tw, "...\t%d more\t\t\t\t\n", len(s.Edges)-top)
+			fmt.Fprintf(tw, "...\t%d more\t\t\t\t\t\n", len(s.Edges)-top)
 			break
 		}
 		g := e.Group
 		if g == "" {
 			g = "-"
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s -> %s:%d\t%s\t%s\t%d\n", e.Risk, e.Verdict, e.Client, e.Server, e.ServerPort,
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s -> %s:%d\t%s\t%s\t%d\n", e.Risk, e.Verdict, e.USG2026.Urgency, e.Client, e.Server, e.ServerPort,
 			strings.TrimPrefix(e.Version, "TLS "), g, e.Count)
 	}
 	tw.Flush()
